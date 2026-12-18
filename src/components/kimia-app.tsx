@@ -18,6 +18,8 @@ import {
 import { cloudEnabled as CLOUD } from "@/lib/cloud/client";
 import { useCloud } from "@/lib/cloud/use-cloud";
 import { SIGNUP_ROLES, validateSignup } from "@/lib/app/accounts";
+import { exportCasesCsv, exportCasesXlsx } from "@/lib/export-xlsx";
+import { useWeighbridge } from "@/lib/weighbridge/use-weighbridge";
 
 type Page = "dash" | "inbox" | "new" | "cases" | "file" | "scale" | "archive" | "notices" | "reports" | "staff" | "settings";
 
@@ -166,9 +168,22 @@ export function KimiaApp() {
     patch((d) => notify(note, id, { ...d, cases: d.cases.map((c) => (c.id === id ? fn(c) : c)) }));
   }
 
-  function approve(id: string, method: "stamp" | "sign", dataUrl?: string) {
+  async function approve(id: string, method: "stamp" | "sign", dataUrl?: string) {
     const c = data.cases.find((x) => x.id === id);
     if (!c || !canAct(who.role, c)) return ping("این مرحله برای نقش شما نیست");
+
+    // مسیر امن: منطق و کنترل دسترسی در سرور
+    if (CLOUD) {
+      setBusy(true);
+      const r = await cloud.secureApprove(id, method, dataUrl);
+      setBusy(false);
+      if (r.error) return ping(r.error, 4000);
+      // اعلان توسط سرور ساخته و از طریق applyRpc اعمال شده
+      ping("تأیید ثبت شد");
+      return;
+    }
+
+    // مسیر آفلاین / بدون ابر (منطق قبلی)
     const slot = c.step as Slot;
     const path = pathOf(c);
     const idx = path.indexOf(slot);
@@ -189,7 +204,7 @@ export function KimiaApp() {
         ...row,
         step: next,
         returned: false,
-        marks: [...row.marks.filter((m) => !(m.slot === slot && m.stale)), mark],
+        marks: [...row.marks.filter((m) => !(m.slot === slot && !m.stale)), mark],
         history: [...row.history, { at: nowStamp(), actor: who.name, action: method === "sign" ? "امضای دستی" : "تأیید و مهر", note: SLOT_LABEL[slot] }],
       }),
       next === "scale" ? "تأییدها کامل شد و پرونده به باسکول و بایگانی رفت." : "پرونده به مرحله بعد رفت.",
@@ -197,7 +212,15 @@ export function KimiaApp() {
     ping("تأیید ثبت شد");
   }
 
-  function newVersion(id: string, name: string, url: string) {
+  async function newVersion(id: string, name: string, url: string) {
+    if (CLOUD) {
+      setBusy(true);
+      const r = await cloud.secureNewVersion(id, name, url);
+      setBusy(false);
+      if (r.error) return ping(r.error, 4000);
+      ping("نسخه جدید ثبت شد");
+      return;
+    }
     updateCase(
       id,
       (c) => ({
@@ -215,9 +238,19 @@ export function KimiaApp() {
     );
   }
 
-  function reject(id: string) {
+  async function reject(id: string) {
     const reason = window.prompt("علت رد") ?? "";
     if (!reason.trim()) return;
+
+    if (CLOUD) {
+      setBusy(true);
+      const r = await cloud.secureReject(id, reason.trim());
+      setBusy(false);
+      if (r.error) return ping(r.error, 4000);
+      ping("پرونده رد شد");
+      return;
+    }
+
     updateCase(
       id,
       (c) => ({
@@ -230,8 +263,18 @@ export function KimiaApp() {
     );
   }
 
-  function sendBack(id: string, to: Slot, reason: string) {
+  async function sendBack(id: string, to: Slot, reason: string) {
     if (!canReturn(who.role)) return ping("مجوز برگشت ندارید");
+
+    if (CLOUD) {
+      setBusy(true);
+      const r = await cloud.secureReturn(id, to, reason);
+      setBusy(false);
+      if (r.error) return ping(r.error, 4000);
+      ping("برگشت ثبت شد. تأییدهای قبلی حذف نشدند.");
+      return;
+    }
+
     updateCase(
       id,
       (c) => {
@@ -253,6 +296,7 @@ export function KimiaApp() {
   }
 
   function refer(id: string, to: Slot, reason: string) {
+    // ارجاع هنوز فقط سمت کلاینت است (کم‌حساس‌تر)
     updateCase(
       id,
       (c) => ({
@@ -264,9 +308,19 @@ export function KimiaApp() {
     );
   }
 
-  function stop(id: string) {
+  async function stop(id: string) {
     const reason = window.prompt("علت توقف") ?? "";
     if (!reason.trim()) return;
+
+    if (CLOUD) {
+      setBusy(true);
+      const r = await cloud.secureStop(id, reason.trim());
+      setBusy(false);
+      if (r.error) return ping(r.error, 4000);
+      ping("پرونده متوقف شد");
+      return;
+    }
+
     updateCase(id, (c) => ({ ...c, stopped: true, history: [...c.history, { at: nowStamp(), actor: who.name, action: "توقف", note: reason.trim() }] }), "پرونده متوقف شد.");
   }
 
@@ -715,7 +769,13 @@ function CaseView(props: {
           {c.history.map((h, i) => (
             <p key={i} className="mb-1">{h.at} — {h.actor}: {h.action} {h.note}</p>
           ))}
-          {c.exit && <p className="mt-2 text-ink">خروج: خالص {(c.exit.gross - c.exit.tare).toLocaleString("fa-IR")} کیلو — {c.exit.operator}</p>}
+          {c.exit && (
+            <p className="mt-2 text-ink">
+              خروج: خالص {(c.exit.gross - c.exit.tare).toLocaleString("fa-IR")} کیلو
+              {c.exit.operator ? ` — ${c.exit.operator}` : ""}
+              {c.exit.source === "device" ? " · از دستگاه باسکول" : c.exit.source === "simulator" ? " · شبیه‌ساز" : " · دستی"}
+            </p>
+          )}
         </section>
         <section className="rounded-2xl border border-line bg-card p-3">
           {c.messages.map((m) => (
@@ -820,56 +880,144 @@ function ScaleBoard({
   const [tare, setTare] = useState("");
   const [gross, setGross] = useState("");
   const [note, setNote] = useState("");
+  const [enteredAt, setEnteredAt] = useState("");
+  const scale = useWeighbridge();
+
+  useEffect(() => {
+    if (!id && ready[0]?.id) setId(ready[0].id);
+  }, [ready, id]);
+
+  function capture(kind: "tare" | "gross") {
+    const w = scale.status.weight;
+    if (w == null || !(w > 0)) return window.alert("وزن معتبری از باسکول خوانده نشده است.");
+    if (kind === "tare") {
+      setTare(String(w));
+      setEnteredAt(nowStamp());
+    } else {
+      setGross(String(w));
+    }
+  }
+
+  function sourceOf(): NonNullable<CaseFile["exit"]>["source"] {
+    if (scale.status.mode === "serial") return "device";
+    if (scale.status.mode === "simulator") return "simulator";
+    return "manual";
+  }
+
   return (
     <div className="grid gap-4 lg:grid-cols-2">
       {can && (
-        <form
-          className="space-y-2 rounded-2xl border border-line bg-card p-4"
-          onSubmit={(e) => {
-            e.preventDefault();
-            const t = Number(tare), g = Number(gross);
-            if (!id || !driver.trim() || !plate.trim() || !(t > 0) || !(g > t)) return window.alert("راننده، خودرو و وزن‌ها را درست وارد کنید (وزن پر باید از وزن خالی بیشتر باشد).");
-            onSave(id, { driver: driver.trim(), plate: plate.trim(), enteredAt: nowStamp(), leftAt: nowStamp(), tare: t, gross: g, note, operator: "" });
-            setDriver(""); setPlate(""); setTare(""); setGross(""); setNote("");
-          }}
-        >
-          <h2 className="font-semibold">ثبت خروج</h2>
-          <p className="text-xs text-muted">اگر تأییدها کامل نباشد، خروج ثبت نمی‌شود.</p>
-          <select value={id} onChange={(e) => setId(e.target.value)} className="w-full rounded-lg border border-line px-2 py-2 text-sm">
-            {ready.map((r) => (
-              <option key={r.id} value={r.id}>{r.id}</option>
-            ))}
-          </select>
-          <input value={driver} onChange={(e) => setDriver(e.target.value)} className="w-full rounded-lg border border-line px-2 py-2 text-sm" placeholder="راننده" />
-          <input value={plate} onChange={(e) => setPlate(e.target.value)} className="w-full rounded-lg border border-line px-2 py-2 text-sm" placeholder="خودرو" />
-          <input type="number" inputMode="numeric" value={tare} onChange={(e) => setTare(e.target.value)} className="w-full rounded-lg border border-line px-2 py-2 text-sm" placeholder="وزن خالی خودرو (کیلوگرم)" />
-          <input type="number" inputMode="numeric" value={gross} onChange={(e) => setGross(e.target.value)} className="w-full rounded-lg border border-line px-2 py-2 text-sm" placeholder="وزن پر خودرو (کیلوگرم)" />
-          <p className="text-sm">خالص: {Math.max(0, Number(gross) - Number(tare)).toLocaleString("fa-IR")} کیلوگرم</p>
-          <input value={note} onChange={(e) => setNote(e.target.value)} placeholder="مغایرت یا توضیح" className="w-full rounded-lg border border-line px-2 py-2 text-sm" />
-          <button className="w-full rounded-lg bg-clay py-2 text-card" type="submit" disabled={!ready.length}>تأیید خروج</button>
-        </form>
+        <>
+          <div className="space-y-3 rounded-2xl border border-line bg-card p-4">
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="font-semibold">اتصال باسکول</h2>
+              <span className={`rounded-full px-2 py-0.5 text-xs ${scale.status.connected ? "bg-emerald-100 text-emerald-800" : "bg-paper text-muted"}`}>
+                {scale.status.connected ? (scale.status.stable ? "متصل · پایدار" : "متصل · در حال خواندن") : "قطع"}
+              </span>
+            </div>
+            <p className="text-xs text-muted">
+              باسکول USB/سریال از طریق Web Serial (Chrome یا Edge دسکتاپ) یا حالت شبیه‌ساز برای تست بدون سخت‌افزار.
+            </p>
+            <div className="flex flex-wrap items-center gap-2">
+              <label className="text-xs text-muted">Baud</label>
+              <select
+                className="rounded-lg border border-line px-2 py-1 text-sm"
+                value={scale.settings.baudRate}
+                disabled={scale.status.connected}
+                onChange={(e) => scale.setBaudRate(Number(e.target.value))}
+              >
+                {scale.baudOptions.map((b) => (
+                  <option key={b} value={b}>{b}</option>
+                ))}
+              </select>
+              {!scale.status.connected ? (
+                <>
+                  <button type="button" className="rounded-lg bg-clay px-3 py-1.5 text-sm text-card" onClick={() => void scale.connectSerial()} disabled={!scale.serialSupported}>
+                    اتصال دستگاه
+                  </button>
+                  <button type="button" className="rounded-lg border border-line px-3 py-1.5 text-sm" onClick={() => void scale.startSimulator()}>
+                    شبیه‌ساز
+                  </button>
+                </>
+              ) : (
+                <button type="button" className="rounded-lg border border-line px-3 py-1.5 text-sm" onClick={() => void scale.disconnect()}>
+                  قطع اتصال
+                </button>
+              )}
+            </div>
+            {!scale.serialSupported && (
+              <p className="text-xs text-amber-700">Web Serial در این محیط پشتیبانی نمی‌شود؛ از شبیه‌ساز یا ورود دستی استفاده کنید.</p>
+            )}
+            {scale.status.error && <p className="text-xs text-red-600">{scale.status.error}</p>}
+            {scale.status.connected && (
+              <div className="rounded-xl bg-night px-4 py-3 text-card">
+                <div className="text-xs text-line">{scale.status.portLabel}</div>
+                <div className="mt-1 font-mono text-3xl tracking-tight">
+                  {scale.status.weight != null ? scale.status.weight.toLocaleString("fa-IR") : "—"}
+                  <span className="mr-2 text-base text-line">کیلوگرم</span>
+                </div>
+                <div className="mt-3 flex flex-wrap gap-2">
+                  <button type="button" className="rounded-lg bg-clay px-3 py-1.5 text-sm" onClick={() => capture("tare")}>ثبت به‌عنوان وزن خالی</button>
+                  <button type="button" className="rounded-lg bg-white/15 px-3 py-1.5 text-sm" onClick={() => capture("gross")}>ثبت به‌عنوان وزن پر</button>
+                </div>
+              </div>
+            )}
+          </div>
+
+          <form
+            className="space-y-2 rounded-2xl border border-line bg-card p-4"
+            onSubmit={(e) => {
+              e.preventDefault();
+              const t = Number(tare), g = Number(gross);
+              if (!id || !driver.trim() || !plate.trim() || !(t > 0) || !(g > t)) {
+                return window.alert("راننده، خودرو و وزن‌ها را درست وارد کنید (وزن پر باید از وزن خالی بیشتر باشد).");
+              }
+              const now = nowStamp();
+              onSave(id, {
+                driver: driver.trim(),
+                plate: plate.trim(),
+                enteredAt: enteredAt || now,
+                leftAt: now,
+                tare: t,
+                gross: g,
+                note,
+                operator: "",
+                source: sourceOf(),
+              });
+              setDriver(""); setPlate(""); setTare(""); setGross(""); setNote(""); setEnteredAt("");
+            }}
+          >
+            <h2 className="font-semibold">ثبت خروج</h2>
+            <p className="text-xs text-muted">وزن را از باسکول بخوانید یا دستی وارد کنید. اگر تأییدها کامل نباشد، خروج ثبت نمی‌شود.</p>
+            <select value={id} onChange={(e) => setId(e.target.value)} className="w-full rounded-lg border border-line px-2 py-2 text-sm">
+              {ready.length === 0 && <option value="">پرونده آماده‌ای نیست</option>}
+              {ready.map((r) => (
+                <option key={r.id} value={r.id}>{r.id}</option>
+              ))}
+            </select>
+            <input value={driver} onChange={(e) => setDriver(e.target.value)} className="w-full rounded-lg border border-line px-2 py-2 text-sm" placeholder="راننده" />
+            <input value={plate} onChange={(e) => setPlate(e.target.value)} className="w-full rounded-lg border border-line px-2 py-2 text-sm" placeholder="پلاک خودرو" />
+            <input type="number" inputMode="decimal" value={tare} onChange={(e) => setTare(e.target.value)} className="w-full rounded-lg border border-line px-2 py-2 text-sm" placeholder="وزن خالی خودرو (کیلوگرم)" />
+            <input type="number" inputMode="decimal" value={gross} onChange={(e) => setGross(e.target.value)} className="w-full rounded-lg border border-line px-2 py-2 text-sm" placeholder="وزن پر خودرو (کیلوگرم)" />
+            <p className="text-sm">خالص: {Math.max(0, Number(gross) - Number(tare) || 0).toLocaleString("fa-IR")} کیلوگرم</p>
+            <input value={note} onChange={(e) => setNote(e.target.value)} placeholder="مغایرت یا توضیح" className="w-full rounded-lg border border-line px-2 py-2 text-sm" />
+            <button className="w-full rounded-lg bg-clay py-2 text-card" type="submit" disabled={!ready.length}>تأیید خروج</button>
+          </form>
+        </>
       )}
-      <div className="rounded-2xl border border-line bg-card p-4 text-sm">
+      <div className={`rounded-2xl border border-line bg-card p-4 text-sm ${can ? "lg:col-span-2" : ""}`}>
+        <h3 className="mb-2 font-semibold">پرونده‌های باسکول</h3>
+        {rows.length === 0 && <p className="text-muted">موردی نیست.</p>}
         {rows.map((r) => (
-          <p key={r.id} className="border-b border-line py-2">{r.id} — {caseStatus(r)} {r.exit ? `خالص ${(r.exit.gross - r.exit.tare).toLocaleString("fa-IR")}` : ""}</p>
+          <p key={r.id} className="border-b border-line py-2">
+            {r.id} — {caseStatus(r)}
+            {r.exit ? ` · خالص ${(r.exit.gross - r.exit.tare).toLocaleString("fa-IR")} کیلو` : ""}
+            {r.exit?.source === "device" ? " · از دستگاه" : r.exit?.source === "simulator" ? " · شبیه‌ساز" : r.exit ? " · دستی" : ""}
+          </p>
         ))}
       </div>
     </div>
   );
-}
-
-function exportCsv(rows: CaseFile[]) {
-  const head = ["شناسه", "تاریخ ایجاد", "ایجادکننده", "نوع", "وضعیت", "راننده", "پلاک", "وزن خالص (کیلوگرم)", "ورود", "خروج", "توضیح"];
-  const q = (v: unknown) => '"' + String(v ?? "").replace(/"/g, '""') + '"';
-  const lines = rows.map((c) =>
-    [c.id, c.createdAt, c.createdBy, c.route === "export" ? "صادراتی" : "عادی", caseStatus(c), c.exit?.driver, c.exit?.plate, c.exit ? c.exit.gross - c.exit.tare : "", c.exit?.enteredAt, c.exit?.leftAt, c.note].map(q).join(","),
-  );
-  const blob = new Blob(["\ufeff" + [head.map(q).join(","), ...lines].join("\r\n")], { type: "text/csv;charset=utf-8" });
-  const a = document.createElement("a");
-  a.href = URL.createObjectURL(blob);
-  a.download = "kimia-ceram-report.csv";
-  a.click();
-  URL.revokeObjectURL(a.href);
 }
 
 function Reports({ cases }: { cases: CaseFile[] }) {
@@ -887,7 +1035,10 @@ function Reports({ cases }: { cases: CaseFile[] }) {
           <button key={k} type="button" className={`rounded-full px-3 py-1 text-sm ${kind === k ? "bg-clay text-card" : "bg-card"}`} onClick={() => setKind(k)}>{k}</button>
         ))}
       </div>
-      <button type="button" className="mb-3 rounded-full bg-clay px-4 py-1 text-sm text-card" onClick={() => exportCsv(rows)}>خروجی Excel ({rows.length} پرونده)</button>
+      <div className="mb-3 flex flex-wrap gap-2">
+        <button type="button" className="rounded-full bg-clay px-4 py-1 text-sm text-card" onClick={() => exportCasesXlsx(rows)}>خروجی Excel ({rows.length} پرونده)</button>
+        <button type="button" className="rounded-full border border-line bg-card px-4 py-1 text-sm" onClick={() => exportCasesCsv(rows)}>خروجی CSV</button>
+      </div>
       <List rows={rows} onOpen={() => undefined} />
     </div>
   );

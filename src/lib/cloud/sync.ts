@@ -107,3 +107,85 @@ export async function upsertPolicy(p: Policy, uid: string) {
   const { error } = await client().from("app_settings").upsert({ key: "policy", data: p, updated_by: uid, updated_at: new Date().toISOString() });
   if (error) throw error;
 }
+
+// ───────── عملیات امن سمت سرور (RPC) ─────────
+function mapRpcError(e: { message?: string; code?: string }): string {
+  const msg = e?.message ?? "";
+  if (msg.includes("UNAUTHORIZED")) return "نشست شما منقضی شده است. دوباره وارد شوید.";
+  if (msg.includes("FORBIDDEN_ROLE")) return "این عملیات برای نقش شما مجاز نیست.";
+  if (msg.includes("CASE_NOT_FOUND")) return "پرونده پیدا نشد.";
+  if (msg.includes("CASE_NOT_ACTIONABLE")) return "این پرونده در وضعیت فعلی قابل تغییر نیست.";
+  if (msg.includes("REASON_REQUIRED")) return "علت را وارد کنید.";
+  if (msg.includes("WORKFLOW_LOCKED")) return "تغییر مرحله تأیید فقط از مسیر امن سرور مجاز است.";
+  if (msg.includes("INVALID_METHOD") || msg.includes("INVALID_SLOT") || msg.includes("INVALID_STEP")) return "درخواست نامعتبر است.";
+  return "خطای سرور: " + (msg || "عملیات انجام نشد");
+}
+
+export type RpcResult = { case: CaseFile; notice: Notice };
+
+async function parseRpcPayload(raw: unknown): Promise<RpcResult> {
+  const payload = raw as { case?: CaseFile; notice?: Notice } | CaseFile;
+  // سازگاری با نسخه‌های قبلی که فقط case برمی‌گرداندند
+  if (payload && typeof payload === "object" && "case" in payload && payload.case) {
+    const [localized] = await localize([payload.case]);
+    return { case: localized, notice: payload.notice as Notice };
+  }
+  const [localized] = await localize([payload as CaseFile]);
+  return { case: localized, notice: { id: "n" + Date.now(), text: "", at: "", caseId: localized.id, read: false } };
+}
+
+/** تأیید پرونده از طریق تابع امن سرور */
+export async function rpcApprove(caseId: string, method: "stamp" | "sign", dataUrl?: string): Promise<RpcResult> {
+  const { data, error } = await client().rpc("case_approve", {
+    p_case_id: caseId,
+    p_method: method,
+    p_data_url: dataUrl ?? null,
+  });
+  if (error) throw new Error(mapRpcError(error));
+  return parseRpcPayload(data);
+}
+
+export async function rpcReject(caseId: string, reason: string): Promise<RpcResult> {
+  const { data, error } = await client().rpc("case_reject", {
+    p_case_id: caseId,
+    p_reason: reason,
+  });
+  if (error) throw new Error(mapRpcError(error));
+  return parseRpcPayload(data);
+}
+
+export async function rpcReturn(caseId: string, toSlot: string, reason: string): Promise<RpcResult> {
+  const { data, error } = await client().rpc("case_return", {
+    p_case_id: caseId,
+    p_to_slot: toSlot,
+    p_reason: reason,
+  });
+  if (error) throw new Error(mapRpcError(error));
+  return parseRpcPayload(data);
+}
+
+export async function rpcStop(caseId: string, reason: string): Promise<RpcResult> {
+  const { data, error } = await client().rpc("case_stop", {
+    p_case_id: caseId,
+    p_reason: reason,
+  });
+  if (error) throw new Error(mapRpcError(error));
+  return parseRpcPayload(data);
+}
+
+export async function rpcNewVersion(caseId: string, name: string, url: string): Promise<RpcResult> {
+  let storedUrl = url;
+  if (url.startsWith("data:")) {
+    const path = await upload(url, caseId);
+    storedUrl = PFX + path;
+  } else if (signedToPath.has(url)) {
+    storedUrl = PFX + signedToPath.get(url)!;
+  }
+  const { data, error } = await client().rpc("case_new_version", {
+    p_case_id: caseId,
+    p_name: name,
+    p_url: storedUrl,
+  });
+  if (error) throw new Error(mapRpcError(error));
+  return parseRpcPayload(data);
+}

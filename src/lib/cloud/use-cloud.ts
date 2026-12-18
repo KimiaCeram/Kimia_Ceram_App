@@ -2,8 +2,9 @@ import { useCallback, useEffect, useRef, useState, type Dispatch, type SetStateA
 import type { CaseFile, AppState } from "@/lib/app/model";
 import type { RealtimeChannel } from "@supabase/supabase-js";
 import { cloudEnabled, emailOf, sb } from "./client";
-import { fetchCases, fetchNotices, fetchPolicy, fetchProfiles, localize, setActive, upsertCases, upsertNotices, upsertPolicy } from "./sync";
+import { fetchCases, fetchNotices, fetchPolicy, fetchProfiles, localize, setActive, upsertCases, upsertNotices, upsertPolicy, rpcApprove, rpcReject, rpcReturn, rpcStop, rpcNewVersion } from "./sync";
 import type { SignupInput } from "@/lib/app/accounts";
+import type { Slot } from "@/lib/app/model";
 
 type Notice = AppState["notices"][number];
 type Result = { error?: string; info?: string };
@@ -187,5 +188,84 @@ export function useCloud(data: AppState, setData: Dispatch<SetStateAction<AppSta
     resetLocal();
   }, [resetLocal, unsubscribe]);
 
-  return { ready, syncError, login, signup, logout };
+  /** اعمال نتیجه RPC (پرونده + اعلان سرور) روی state محلی */
+  const applyRpc = useCallback((c: CaseFile, notice?: Notice) => {
+    last.current.cases.set(c.id, JSON.stringify(c));
+    if (notice?.id) last.current.notices.set(notice.id, JSON.stringify(notice));
+    setData((d) => {
+      const cases = d.cases.map((x) => (x.id === c.id ? c : x));
+      const notices = notice?.id
+        ? (d.notices.some((x) => x.id === notice.id) ? d.notices.map((x) => (x.id === notice.id ? notice : x)) : [notice, ...d.notices])
+        : d.notices;
+      return { ...d, cases, notices };
+    });
+  }, [setData]);
+
+  const secureApprove = useCallback(async (caseId: string, method: "stamp" | "sign", dataUrl?: string): Promise<{ error?: string }> => {
+    if (!cloudEnabled) return { error: "اتصال ابری فعال نیست" };
+    try {
+      const r = await rpcApprove(caseId, method, dataUrl);
+      applyRpc(r.case, r.notice);
+      return {};
+    } catch (e) {
+      return { error: e instanceof Error ? e.message : "تأیید انجام نشد" };
+    }
+  }, [applyRpc]);
+
+  const secureReject = useCallback(async (caseId: string, reason: string): Promise<{ error?: string }> => {
+    if (!cloudEnabled) return { error: "اتصال ابری فعال نیست" };
+    try {
+      const r = await rpcReject(caseId, reason);
+      applyRpc(r.case, r.notice);
+      return {};
+    } catch (e) {
+      return { error: e instanceof Error ? e.message : "رد انجام نشد" };
+    }
+  }, [applyRpc]);
+
+  const secureReturn = useCallback(async (caseId: string, to: Slot, reason: string): Promise<{ error?: string }> => {
+    if (!cloudEnabled) return { error: "اتصال ابری فعال نیست" };
+    try {
+      const r = await rpcReturn(caseId, to, reason);
+      applyRpc(r.case, r.notice);
+      return {};
+    } catch (e) {
+      return { error: e instanceof Error ? e.message : "برگشت انجام نشد" };
+    }
+  }, [applyRpc]);
+
+  const secureStop = useCallback(async (caseId: string, reason: string): Promise<{ error?: string }> => {
+    if (!cloudEnabled) return { error: "اتصال ابری فعال نیست" };
+    try {
+      const r = await rpcStop(caseId, reason);
+      applyRpc(r.case, r.notice);
+      return {};
+    } catch (e) {
+      return { error: e instanceof Error ? e.message : "توقف انجام نشد" };
+    }
+  }, [applyRpc]);
+
+  const secureNewVersion = useCallback(async (caseId: string, name: string, url: string): Promise<{ error?: string }> => {
+    if (!cloudEnabled) return { error: "اتصال ابری فعال نیست" };
+    try {
+      const r = await rpcNewVersion(caseId, name, url);
+      applyRpc(r.case, r.notice);
+      return {};
+    } catch (e) {
+      return { error: e instanceof Error ? e.message : "نسخه جدید ثبت نشد" };
+    }
+  }, [applyRpc]);
+
+  return {
+    ready,
+    syncError,
+    login,
+    signup,
+    logout,
+    secureApprove,
+    secureReject,
+    secureReturn,
+    secureStop,
+    secureNewVersion,
+  };
 }

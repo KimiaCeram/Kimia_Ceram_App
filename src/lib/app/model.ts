@@ -46,6 +46,8 @@ export type ExitInfo = {
   gross: number;
   note: string;
   operator: string;
+  /** منبع ثبت وزن: دستی، دستگاه واقعی، یا شبیه‌ساز */
+  source?: "manual" | "device" | "simulator";
 };
 
 export type CaseFile = {
